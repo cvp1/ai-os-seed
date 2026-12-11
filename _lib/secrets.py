@@ -140,7 +140,15 @@ def _host_slug():
     try:
         from _lib import fleet_host
     except ImportError:  # loaded as a bare module (e.g. seed layout)
-        import fleet_host  # type: ignore
+        try:
+            import fleet_host  # type: ignore
+        except ImportError:
+            # Seed install: no fleet registry ships, so fall back to the short
+            # hostname. hosts/<that>/ won't exist there, so source_map() returns
+            # {} -- the intended "files as before" path. (v0.4.15-alpha crashed
+            # selftest.py here: cc-handoff ...5ebf.)
+            import socket
+            return (socket.gethostname() or "").split(".", 1)[0].lower()
     return fleet_host.slug()
 
 

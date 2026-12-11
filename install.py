@@ -1048,12 +1048,43 @@ def _tree_is_pristine(shipped: Path, installed: Path) -> bool:
     return all(_tree_is_pristine(shipped / d, installed / d) for d in cmp.common_dirs)
 
 
-def uninstall(target: Path):
+# Every job this installer can ever add to scheduler/manifest.yml. A job not
+# in this set is the operator's, and uninstall must not de-schedule it.
+SEED_JOB_NAMES = {"hello_fleet", "repo_hygiene", "freshness", "mesh_watch"}
+
+
+def _manifest_job_names(manifest: Path) -> list:
+    names = []
+    for line in manifest.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if s.startswith("- name:"):
+            names.append(s[len("- name:"):].strip().strip("'\""))
+    return names
+
+
+def uninstall(target: Path, force_deschedule: bool = False):
     sync = target / "scheduler" / "sync.py"
     manifest = target / "scheduler" / "manifest.yml"
     if not (sync.exists() and manifest.exists() and (target / "PRINCIPLES.md").exists()):
         return die(f"{target} doesn't look like an AI-OS Seed install — refusing "
                    f"to delete it. Remove it yourself if you're sure.")
+    # Run from inside the install, the pristine checks below compare a
+    # directory with itself, always say "pristine", and rmtree a customized
+    # memory/ and policy.yml (cc-handoff ...9f04). Refuse before touching anything.
+    if HERE.resolve() == target.resolve():
+        return die("refusing: install.py is running from inside the install it would remove. "
+                   "Uninstall from a separate checkout of the seed at the installed version.")
+    # Emptying the manifest de-schedules EVERY job in it, not just the seed's.
+    foreign = [n for n in _manifest_job_names(manifest) if n not in SEED_JOB_NAMES]
+    if foreign and not force_deschedule:
+        return die("refusing: scheduler/manifest.yml holds jobs the seed did not add: "
+                   + ", ".join(sorted(set(foreign)))
+                   + ". Uninstall would de-schedule them. Move them out first, or pass "
+                     "--force-deschedule to remove them along with the seed.")
+    owned, owned_problems = _operator_declared(target, [])
+    for p in owned_problems:
+        print(f"warning: {p}", file=sys.stderr)
+    owned = [e.rstrip("/") for e in owned]
     # Remove exactly the skill symlinks this installer registered (per the
     # receipt) before skills/ goes; .claude/skills/ may also hold the user's own.
     receipt = _load_receipt(target)
@@ -1087,6 +1118,13 @@ def uninstall(target: Path):
         p = target / name
         if not p.exists() and name in OPTIONAL_COMPONENTS:
             continue  # never enabled
+        held = [e for e in owned if e == name or e.startswith(name + "/")]
+        if held and p.exists():
+            # .cc-seed/operator-owned names this path, or something under it;
+            # removing the parent would take it too, so the whole name stays.
+            print(f"kept {p} — .cc-seed/operator-owned lists {held[0]}; "
+                  f"delete it yourself if you're sure.")
+            continue
         if name == "memory" and p.is_dir() and not _memory_is_pristine(p):
             # memory/ is deleted only when byte-identical to the shipped
             # scaffold; otherwise it is the user's and is kept.
@@ -3698,6 +3736,9 @@ def main():
                          "the install receipt and --package's pristine manifest")
     ap.add_argument("--package", help="path to the pristine clone dir to audit against (required with --audit)")
     ap.add_argument("--json", action="store_true", help="with --audit, emit the report as JSON")
+    ap.add_argument("--force-deschedule", action="store_true",
+                    help="with --uninstall: also de-schedule jobs in scheduler/manifest.yml "
+                         "that the seed did not add (refused by default)")
     ap.add_argument("--uninstall", action="store_true",
                     help="de-schedule managed jobs and remove the install")
     ap.add_argument("--apply-proposal", metavar="SLUG",
@@ -3812,6 +3853,8 @@ def main():
         return die("--allowed-signers only applies to --approve import-pack")
     if args.allow_unsigned and args.approve != "import-pack":
         return die("--allow-unsigned only applies to --approve import-pack")
+    if args.force_deschedule and not args.uninstall:
+        return die("--force-deschedule only applies to --uninstall")
     if args.force and not args.set_engagement:
         return die("--force only applies to --set-engagement")
     if args.approve == "import-pack" and not args.from_pack:
@@ -3838,7 +3881,7 @@ def main():
     if args.adopt_baseline:
         return do_adopt_baseline(target)
     if args.uninstall:
-        return uninstall(target)
+        return uninstall(target, args.force_deschedule)
     if args.enable_demo:
         return enable_demo(target)
     if args.enable_governance:

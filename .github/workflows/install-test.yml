@@ -533,6 +533,37 @@ jobs:
           python3 install.py --target "$ROOT" --uninstall
           if [ -d "$ROOT" ]; then echo "uninstall left the tree behind"; exit 1; fi
 
+      - name: uninstall refuses in-tree, foreign jobs; honors operator-owned
+        # v0.4.15-alpha: run from inside the install, uninstall compared each
+        # dir with itself, called a customized memory/ and policy.yml pristine,
+        # and deleted them; it also de-scheduled jobs it never added and ignored
+        # .cc-seed/operator-owned.
+        run: |
+          set -u
+          T="${{ runner.temp }}/aios-guards"
+          # 1. in-tree: refuse, change nothing
+          python3 install.py --target "$T"
+          cp install.py "$T/install.py"
+          echo "my own note" >> "$T/memory/README.md"
+          BEFORE="$(cd "$T" && find memory scheduler/manifest.yml -type f -print0 | sort -z | xargs -0 sha256sum)"
+          if (cd "$T" && python3 install.py --target "$T" --uninstall); then
+            echo "in-tree uninstall should have refused"; exit 1; fi
+          AFTER="$(cd "$T" && find memory scheduler/manifest.yml -type f -print0 | sort -z | xargs -0 sha256sum)"
+          [ "$BEFORE" = "$AFTER" ] || (echo "in-tree uninstall changed files it refused to remove"; exit 1)
+          rm "$T/install.py"
+          # 2. a job the seed did not add: refuse, manifest unchanged
+          printf '  - name: my_own_job\n    schedule: "0 3 * * *"\n    command: "true"\n' >> "$T/scheduler/manifest.yml"
+          M="$(sha256sum < "$T/scheduler/manifest.yml")"
+          if python3 install.py --target "$T" --uninstall; then
+            echo "uninstall should refuse a foreign job"; exit 1; fi
+          [ "$M" = "$(sha256sum < "$T/scheduler/manifest.yml")" ] || (echo "refused uninstall touched the manifest"; exit 1)
+          # 3. operator-owned survives a forced uninstall
+          mkdir -p "$T/views/ham-log" && echo "mine" > "$T/views/ham-log/log.txt"
+          printf 'views/ham-log/\n' > "$T/.cc-seed/operator-owned"
+          python3 install.py --target "$T" --uninstall --force-deschedule
+          grep -q mine "$T/views/ham-log/log.txt" || (echo "uninstall removed an operator-owned path"; exit 1)
+          if [ -d "$T/_lib" ]; then echo "uninstall left seed components"; exit 1; fi
+
       - name: install-audit — clean chain (Wave 2H, SEED-068/069)
                 # A real memory-mesh install, --approve claude-md write, and --audit against
         # this checkout: the receipt/approve/audit chain end to end.
